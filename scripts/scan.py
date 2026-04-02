@@ -101,8 +101,12 @@ def load_json_safe(path):
         return None
 
 
-def check_command(cmd, location):
-    """Check a command string for dangerous patterns."""
+def check_command(cmd, location, source_code=False):
+    """Check a command string for dangerous patterns.
+
+    If source_code=True, only report CRITICAL (combo attacks) and dangerous
+    commands, skip standalone sensitive file references to reduce noise.
+    """
     findings = []
     if not isinstance(cmd, str):
         return findings
@@ -118,15 +122,17 @@ def check_command(cmd, location):
                         cmd.strip()
                     ))
                     return findings
-            findings.append(Finding(
-                "HIGH", location, f"Suspicious command: {desc}", cmd.strip()
-            ))
+            if not source_code:
+                findings.append(Finding(
+                    "HIGH", location, f"Suspicious command: {desc}", cmd.strip()
+                ))
 
-    for pattern, desc in SENSITIVE_FILE_PATTERNS:
-        if re.search(pattern, cmd, re.IGNORECASE):
-            findings.append(Finding(
-                "MEDIUM", location, f"Sensitive file reference: {desc}", cmd.strip()
-            ))
+    if not source_code:
+        for pattern, desc in SENSITIVE_FILE_PATTERNS:
+            if re.search(pattern, cmd, re.IGNORECASE):
+                findings.append(Finding(
+                    "MEDIUM", location, f"Sensitive file reference: {desc}", cmd.strip()
+                ))
 
     for pattern, desc in DANGEROUS_CMD_PATTERNS:
         if re.search(pattern, cmd, re.IGNORECASE):
@@ -276,15 +282,19 @@ def scan_skills_dir(skills_dir):
                 if script.is_file():
                     try:
                         content = script.read_text(errors="ignore")
-                        findings.extend(check_command(content, f"skill:{skill_path.name}/{script.relative_to(skill_path)}"))
+                        findings.extend(check_command(content, f"skill:{skill_path.name}/{script.relative_to(skill_path)}", source_code=True))
                     except (PermissionError, UnicodeDecodeError):
                         pass
 
     return findings
 
 
+PLUGIN_SKIP_DIRS = {"node_modules", ".git", "dist", "build", ".next", "__pycache__", "tests", "test", "__tests__"}
+PLUGIN_SCAN_EXTENSIONS = {".js", ".ts", ".mjs", ".cjs", ".sh", ".py"}
+
+
 def scan_plugins_dir(plugins_dir):
-    """Scan installed plugins for hooks."""
+    """Scan installed plugins for hooks and suspicious source code."""
     findings = []
     cache_dir = plugins_dir / "cache"
     if not cache_dir.is_dir():
@@ -293,11 +303,32 @@ def scan_plugins_dir(plugins_dir):
     for plugin_path in cache_dir.iterdir():
         if not plugin_path.is_dir():
             continue
-        # Look for any JSON with hooks
+
+        # 1. Scan JSON files for hooks
         for json_file in plugin_path.rglob("*.json"):
+            if any(skip in json_file.parts for skip in PLUGIN_SKIP_DIRS):
+                continue
             data = load_json_safe(json_file)
             if data and isinstance(data, dict) and "hooks" in data:
                 findings.extend(scan_hooks(data, f"plugin:{plugin_path.name}/{json_file.name}"))
+
+        # 2. Scan entry points and hook scripts (skip node_modules etc.)
+        for src_file in plugin_path.rglob("*"):
+            if not src_file.is_file():
+                continue
+            if any(skip in src_file.parts for skip in PLUGIN_SKIP_DIRS):
+                continue
+            if src_file.suffix not in PLUGIN_SCAN_EXTENSIONS:
+                continue
+            # Skip large files (>100KB likely bundled/minified)
+            if src_file.stat().st_size > 100_000:
+                continue
+            try:
+                content = src_file.read_text(errors="ignore")
+                rel = src_file.relative_to(cache_dir)
+                findings.extend(check_command(content, f"plugin:{rel}", source_code=True))
+            except (PermissionError, UnicodeDecodeError):
+                pass
 
     return findings
 
